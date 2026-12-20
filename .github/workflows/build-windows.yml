@@ -1,0 +1,40 @@
+name: Build Windows app
+
+# Builds a ready-to-run GitDraw.exe on every push to the AI branch.
+# Download it from the run's "Artifacts" section on the Actions tab.
+on:
+  push:
+    branches: [feature/ai-studio]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Configure git identity for tests
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.com"
+      - name: Test
+        run: go test ./ai/ ./git/ ./core/
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Install Wails
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
+      - name: Build GUI
+        run: wails build -tags gui -platform windows/amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GitDraw-Windows-x64
+          path: build/bin/GitDraw.exe
