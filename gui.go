@@ -376,6 +376,7 @@ func runGUI() {
 		},
 		BackgroundColour: &options.RGBA{R: 13, G: 13, B: 13, A: 1},
 		OnStartup:        app.startup,
+		OnDomReady:       app.domReady,
 		Bind: []interface{}{
 			app,
 		},
