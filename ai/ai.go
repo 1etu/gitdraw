@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	GridWeeks = 53
-	GridDays  = 7
+	GridWeeks   = 53
+	GridDays    = 7
+	MinArtWidth = 4 // narrowest canvas the AI is asked to draw on
 
 	maxMessages      = 150
 	maxMessageRunes  = 100
@@ -313,7 +314,8 @@ type Cell struct {
 	Level int `json:"level"`
 }
 
-// Art is a 7-row by 53-column picture; every character is '0'..'4'.
+// Art is a 7-row picture (53 columns by default, or the width that was asked
+// for); every character is '0'..'4'.
 type Art struct {
 	Rows []string `json:"rows"`
 }
@@ -322,7 +324,7 @@ type Art struct {
 func (a Art) Cells() []Cell {
 	var cells []Cell
 	for day, row := range a.Rows {
-		for week := 0; week < len(row) && week < GridWeeks; week++ {
+		for week := 0; week < len(row); week++ {
 			if lv := int(row[week] - '0'); lv >= 1 && lv <= 4 {
 				cells = append(cells, Cell{Week: week, Day: day, Level: lv})
 			}
@@ -336,26 +338,46 @@ type ArtRequest struct {
 	Prompt   string
 	Previous []string // rows of the picture being refined (optional)
 	Feedback string   // what to change (optional)
+	Width    int      // columns (weeks) available; 0 means the full 53
 }
 
-func centerRow(row string) string {
-	pad := GridWeeks - len(row)
+func clampWidth(w int) int {
+	switch {
+	case w <= 0 || w > GridWeeks:
+		return GridWeeks
+	case w < MinArtWidth:
+		return MinArtWidth
+	}
+	return w
+}
+
+func centerRow(row string, width int) string {
+	pad := width - len(row)
+	if pad < 0 {
+		return row[:width]
+	}
 	left := pad / 2
 	return strings.Repeat("0", left) + row + strings.Repeat("0", pad-left)
 }
 
-func artSystemPrompt() string {
-	heart := []string{"04400440", "44444444", "44444444", "04444440", "00444400", "00044000", "00000000"}
-	rows := make([]string, len(heart))
-	for i, r := range heart {
-		rows[i] = `"` + centerRow(r) + `"`
+func artSystemPrompt(width int) string {
+	example := ""
+	if width >= 8 {
+		heart := []string{"04400440", "44444444", "44444444", "04444440", "00444400", "00044000", "00000000"}
+		rows := make([]string, len(heart))
+		for i, r := range heart {
+			rows[i] = `"` + centerRow(r, width) + `"`
+		}
+		example = "\nExample for \"a heart\":\n{\"rows\": [" + strings.Join(rows, ",") + "]}"
 	}
-	return `You design pixel art for the GitHub contribution graph: a grid of 7 rows (row 1 = Sunday at the top ... row 7 = Saturday at the bottom) and 53 columns (weeks, oldest on the left).
+	narrow := ""
+	if width < GridWeeks {
+		narrow = fmt.Sprintf(" The canvas is only %d columns wide, so keep the design simple and make it fill that width.", width)
+	}
+	return fmt.Sprintf(`You design pixel art for the GitHub contribution graph: a grid of 7 rows (row 1 = Sunday at the top ... row 7 = Saturday at the bottom) and %[1]d columns (weeks, oldest on the left).
 Each cell is one digit: 0 = empty, 1-4 = increasingly dark green (4 is the darkest).
-Reply with ONLY a JSON object {"rows": [...]} holding exactly 7 strings, each EXACTLY 53 characters made of the digits 0-4. No markdown, no commentary.
-Design tips: only 7 pixels of height exist, so use bold, simple shapes; use 4 for the main shape and 1-3 for shading or outline detail; leave empty space (0) around the subject; centre the subject horizontally unless the user asks for a wide scene, pattern or border. Letters are about 5 cells wide and 7 tall with one empty column between them.
-Example for "a heart":
-{"rows": [` + strings.Join(rows, ",") + `]}`
+Reply with ONLY a JSON object {"rows": [...]} holding exactly 7 strings, each EXACTLY %[1]d characters made of the digits 0-4. No markdown, no commentary.
+Design tips: only 7 pixels of height exist, so use bold, simple shapes; use 4 for the main shape and 1-3 for shading or outline detail; leave empty space (0) around the subject; centre the subject horizontally unless the user asks for a wide scene, pattern or border. Letters are about 5 cells wide and 7 tall with one empty column between them.%[2]s%[3]s`, width, narrow, example)
 }
 
 func buildArtPrompt(req ArtRequest) string {
@@ -373,7 +395,7 @@ func buildArtPrompt(req ArtRequest) string {
 	return b.String()
 }
 
-func parseArt(raw string) (Art, error) {
+func parseArt(raw string, width int) (Art, error) {
 	js := extractJSON(raw)
 	if js == "" {
 		return Art{}, errors.New("the AI reply did not contain JSON")
@@ -387,10 +409,13 @@ func parseArt(raw string) (Art, error) {
 	} else if err := json.Unmarshal([]byte(js), &rows); err != nil {
 		return Art{}, errors.New("the AI reply was not the expected {\"rows\": [...]} JSON")
 	}
-	return normalizeRows(rows)
+	return normalizeRows(rows, width)
 }
 
-func normalizeRows(rows []string) (Art, error) {
+// normalizeRows cleans model output into exactly 7 rows of target columns:
+// symbols are mapped to digits, narrower pictures are centred and wider ones
+// are cropped around their middle.
+func normalizeRows(rows []string, target int) (Art, error) {
 	if len(rows) != GridDays {
 		return Art{}, fmt.Errorf("expected 7 rows but the AI returned %d", len(rows))
 	}
@@ -426,14 +451,14 @@ func normalizeRows(rows []string) (Art, error) {
 			b = append(b, '0')
 		}
 		switch {
-		case width < GridWeeks:
-			left := (GridWeeks - width) / 2
-			full := bytes.Repeat([]byte{'0'}, GridWeeks)
+		case width < target:
+			left := (target - width) / 2
+			full := bytes.Repeat([]byte{'0'}, target)
 			copy(full[left:], b)
 			b = full
-		case width > GridWeeks:
-			off := (width - GridWeeks) / 2
-			b = b[off : off+GridWeeks]
+		case width > target:
+			off := (width - target) / 2
+			b = b[off : off+target]
 		}
 		if bytes.ContainsAny(b, "1234") {
 			painted = true
@@ -446,19 +471,20 @@ func normalizeRows(rows []string) (Art, error) {
 	return art, nil
 }
 
-// GenerateArt asks the model to draw req.Prompt on the 7x53 grid.
+// GenerateArt asks the model to draw req.Prompt on the 7-row grid.
 func GenerateArt(ctx context.Context, cfg Config, req ArtRequest) (Art, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return Art{}, errors.New("describe what you want the AI to draw")
 	}
+	width := clampWidth(req.Width)
 	user := buildArtPrompt(req)
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		raw, err := chat(ctx, cfg, artSystemPrompt(), user, 0.7)
+		raw, err := chat(ctx, cfg, artSystemPrompt(width), user, 0.7)
 		if err != nil {
 			return Art{}, err
 		}
-		art, err := parseArt(raw)
+		art, err := parseArt(raw, width)
 		if err == nil {
 			return art, nil
 		}

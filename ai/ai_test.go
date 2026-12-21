@@ -103,7 +103,7 @@ func TestConfigValidate(t *testing.T) {
 
 func TestArtNormalisation(t *testing.T) {
 	// Narrow picture gets centred, separators and symbols are tolerated.
-	art, err := normalizeRows([]string{"..#..", "0,4,4,0,0", "#####", "12340", ".....", ".....", "....."})
+	art, err := normalizeRows([]string{"..#..", "0,4,4,0,0", "#####", "12340", ".....", ".....", "....."}, GridWeeks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,10 +116,10 @@ func TestArtNormalisation(t *testing.T) {
 	if art.Rows[0][26] != '4' {
 		t.Fatalf("picture not centred: %q", art.Rows[0])
 	}
-	if _, err := normalizeRows([]string{"1", "1"}); err == nil {
+	if _, err := normalizeRows([]string{"1", "1"}, GridWeeks); err == nil {
 		t.Error("wrong row count must fail")
 	}
-	if _, err := normalizeRows(make([]string, 7)); err == nil {
+	if _, err := normalizeRows(make([]string, 7), GridWeeks); err == nil {
 		t.Error("blank picture must fail")
 	}
 }
@@ -140,5 +140,32 @@ func TestGenerateArtRetriesOnInvalidReply(t *testing.T) {
 	}
 	if cells := art.Cells(); len(cells) != 21 || cells[0].Level != 4 {
 		t.Fatalf("unexpected cells: %d", len(cells))
+	}
+}
+
+func TestNarrowCanvas(t *testing.T) {
+	// A model that ignores the requested width is centred / cropped to it.
+	art, err := normalizeRows([]string{"4444444444", "0000000000", "0000000000", "0000000000", "0000000000", "0000000000", "0000000000"}, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if art.Rows[0] != "444444" || len(art.Rows[6]) != 6 {
+		t.Fatalf("cropping failed: %v", art.Rows)
+	}
+	if cells := art.Cells(); len(cells) != 6 || cells[5].Week != 5 {
+		t.Fatalf("cells should follow the narrow width: %v", cells)
+	}
+	if w := clampWidth(2); w != MinArtWidth {
+		t.Errorf("clampWidth(2) = %d", w)
+	}
+	if w := clampWidth(0); w != GridWeeks {
+		t.Errorf("clampWidth(0) = %d", w)
+	}
+	p := artSystemPrompt(14)
+	if !strings.Contains(p, "14 columns") || !strings.Contains(p, "EXACTLY 14 characters") || strings.Contains(p, "53") {
+		t.Errorf("prompt does not reflect the narrow width:\n%s", p)
+	}
+	if strings.Contains(artSystemPrompt(5), "heart") {
+		t.Error("tiny canvases should not get the 8-wide example")
 	}
 }
