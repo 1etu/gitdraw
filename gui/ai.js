@@ -113,6 +113,132 @@
         ui.providerStatus
     ]);
 
+    // ---------------------------------------------------------- timeline
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const DEFAULT_MIN = 3;
+    const DEFAULT_MAX = 12;
+    const meta = [];                  // meta[week * 7 + day] = { ok, past }
+    let win = { first: 0, last: 52 }; // active week columns for the chosen months
+
+    ui.monthFrom = el('select', { class: 'select' }, MONTHS.map((m, i) => el('option', { value: String(i + 1), text: m })));
+    ui.monthTo = el('select', { class: 'select' }, MONTHS.map((m, i) => el('option', { value: String(i + 1), text: m })));
+    ui.monthTo.value = '12';
+    ui.minC = el('input', { class: 'input ai-num', type: 'number', min: '1', max: '100', value: String(DEFAULT_MIN) });
+    ui.maxC = el('input', { class: 'input ai-num', type: 'number', min: '1', max: '100', value: String(DEFAULT_MAX) });
+    ui.rangeInfo = el('p', { class: 'form-hint' });
+    ui.rangeWarn = el('div', { class: 'ai-status' });
+    ui.levelPreview = el('p', { class: 'form-hint' });
+    ui.clearOutside = el('button', { class: 'btn btn-sm', text: 'Remove cells outside the range', style: 'display:none', onclick: clearOutsideCells });
+
+    const currentYear = () => parseInt(els.yearSelect.value);
+    const monthRange = () => ({ from: parseInt(ui.monthFrom.value), to: parseInt(ui.monthTo.value) });
+    const rangeLabel = () => { const r = monthRange(); return `${MONTHS[r.from - 1]}-${MONTHS[r.to - 1]} ${currentYear()}`; };
+
+    function counts() {
+        const min = parseInt(ui.minC.value);
+        const max = parseInt(ui.maxC.value);
+        return { min, max, valid: Number.isInteger(min) && Number.isInteger(max) && min >= 1 && max >= min && max <= 100 };
+    }
+
+    // Same maths as core.commitsForLevel in Go: spread evenly from min (shade 1) to max (shade 4).
+    function commitsForLevel(level) {
+        const { min, max } = counts();
+        const l = Math.min(4, Math.max(1, level));
+        return min + Math.floor((2 * (max - min) * (l - 1) + 3) / 6);
+    }
+
+    function refreshTimeline() {
+        const y = currentYear();
+        const { from, to } = monthRange();
+        let first = -1, last = -1;
+        document.querySelectorAll('.cell').forEach(cell => {
+            const w = parseInt(cell.dataset.week), d = parseInt(cell.dataset.day);
+            const date = getDateForCell(w, d);
+            const m = date.getMonth() + 1;
+            const ok = date.getFullYear() === y && m >= from && m <= to;
+            meta[w * 7 + d] = { ok, past: Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), 12) <= Date.now() };
+            cell.classList.toggle('gd-out', !ok);
+            if (ok) { if (first < 0 || w < first) first = w; if (w > last) last = w; }
+        });
+        win = first < 0 ? { first: 0, last: 52 } : { first, last };
+
+        ui.rangeInfo.textContent = `${rangeLabel()}: ${win.last - win.first + 1} week columns are active, the greyed-out cells get no commits.`;
+        const c = counts();
+        ui.levelPreview.textContent = c.valid
+            ? `Shade 1 = ${commitsForLevel(1)} commits, shade 2 = ${commitsForLevel(2)}, shade 3 = ${commitsForLevel(3)}, shade 4 = ${commitsForLevel(4)} per day`
+            : 'Use a minimum of at least 1 and a maximum between the minimum and 100.';
+        window.updateCount();
+    }
+
+    // Replaces the page's own counter so it follows the month range and min/max setting.
+    window.updateCount = function () {
+        const { valid } = counts();
+        let total = 0, outside = 0;
+        state.cells.forEach((level, key) => {
+            const [w, d] = key.split('-').map(Number);
+            const m = meta[w * 7 + d];
+            if (m && !m.ok) { outside++; return; }
+            if (valid && (!m || m.past)) total += commitsForLevel(level);
+        });
+        if (els.fillBgCheckbox.checked) {
+            meta.forEach((m, i) => {
+                if (m && m.ok && m.past && !state.cells.has(`${Math.floor(i / 7)}-${i % 7}`)) total += 1;
+            });
+        }
+        els.commitCount.textContent = valid ? total.toLocaleString() : '-';
+        setStatus(ui.rangeWarn, outside ? `${outside} painted cell(s) are outside this range and will be skipped.` : '', 'error');
+        ui.clearOutside.style.display = outside ? '' : 'none';
+    };
+
+    function clearOutsideCells() {
+        saveHistory();
+        Array.from(state.cells.keys()).forEach(key => {
+            const [w, d] = key.split('-').map(Number);
+            const m = meta[w * 7 + d];
+            if (m && !m.ok) {
+                state.cells.delete(key);
+                const cell = document.querySelector(`.cell[data-week="${w}"][data-day="${d}"]`);
+                if (cell) cell.dataset.level = '0';
+            }
+        });
+        window.updateCount();
+    }
+
+    function setMonths(from, to) {
+        ui.monthFrom.value = String(from);
+        ui.monthTo.value = String(to);
+        refreshTimeline();
+    }
+
+    ui.monthFrom.addEventListener('change', () => {
+        if (parseInt(ui.monthFrom.value) > parseInt(ui.monthTo.value)) ui.monthTo.value = ui.monthFrom.value;
+        refreshTimeline();
+    });
+    ui.monthTo.addEventListener('change', () => {
+        if (parseInt(ui.monthTo.value) < parseInt(ui.monthFrom.value)) ui.monthFrom.value = ui.monthTo.value;
+        refreshTimeline();
+    });
+    ui.minC.addEventListener('input', refreshTimeline);
+    ui.maxC.addEventListener('input', refreshTimeline);
+
+    const rangeChips = el('div', { class: 'ai-chips' }, [
+        ['Full year', 1, 12], ['Jan-Mar', 1, 3], ['Apr-Jun', 4, 6], ['Jul-Sep', 7, 9], ['Oct-Dec', 10, 12]
+    ].map(([label, a, b]) => el('span', { class: 'ai-chip', text: label, onclick: () => setMonths(a, b) })));
+
+    const timelineBox = el('div', {}, [
+        el('div', { class: 'form-group' }, [
+            el('label', { text: 'Timeline' }),
+            el('div', { class: 'ai-row' }, [el('span', { class: 'form-hint', text: 'From' }), ui.monthFrom, el('span', { class: 'form-hint', text: 'to' }), ui.monthTo]),
+            rangeChips, ui.rangeInfo, ui.rangeWarn, ui.clearOutside
+        ]),
+        el('div', { class: 'form-group' }, [
+            el('label', { text: 'Commits per day' }),
+            el('div', { class: 'ai-row' }, [el('span', { class: 'form-hint', text: 'Min' }), ui.minC, el('span', { class: 'form-hint', text: 'Max' }), ui.maxC]),
+            ui.levelPreview,
+            el('p', { class: 'form-hint', text: 'Lightest cells get the minimum, darkest cells the maximum. GitHub shades each day relative to your busiest day, so keep the maximum at least about 3x the minimum for clear contrast.' })
+        ])
+    ]);
+
     // --------------------------------------------------------------- art
     ui.artPrompt = el('textarea', { class: 'input', placeholder: 'e.g. a mountain range with a rising sun / a heart / a wave pattern / my name in bold letters' });
     ui.artFeedback = el('input', { class: 'input', type: 'text', placeholder: 'Refine: "make it bigger", "add stars", "thinner lines"' });
@@ -124,7 +250,7 @@
         const rows = [];
         for (let day = 0; day < 7; day++) {
             let r = '';
-            for (let week = 0; week < 53; week++) r += String(state.cells.get(`${week}-${day}`) || 0);
+            for (let week = win.first; week <= win.last; week++) r += String(state.cells.get(`${week}-${day}`) || 0);
             rows.push(r);
         }
         return rows;
@@ -134,8 +260,11 @@
         saveHistory();
         clearGraph();
         cells.forEach(c => {
-            state.cells.set(`${c.week}-${c.day}`, c.level);
-            const cell = document.querySelector(`.cell[data-week="${c.week}"][data-day="${c.day}"]`);
+            const week = c.week + win.first;          // the AI draws on the active columns only
+            const m = meta[week * 7 + c.day];
+            if (week > 52 || (m && !m.ok)) return;   // greyed-out cells stay empty
+            state.cells.set(`${week}-${c.day}`, c.level);
+            const cell = document.querySelector(`.cell[data-week="${week}"][data-day="${c.day}"]`);
             if (cell) cell.dataset.level = String(c.level);
         });
         updateCount();
@@ -151,7 +280,8 @@
             const res = await App().AIDrawArt(
                 JSON.stringify(getCfg()), prompt,
                 refining ? ui.artFeedback.value.trim() : '',
-                refining ? JSON.stringify(currentRows()) : ''
+                refining ? JSON.stringify(currentRows()) : '',
+                win.last - win.first + 1
             );
             if (isError(res)) { setStatus(ui.artStatus, errText(res), 'error'); return; }
             applyArt(JSON.parse(res).cells);
@@ -309,7 +439,10 @@
         return {
             points,
             year: parseInt(els.yearSelect.value),
-            intensity: parseInt(els.intensitySlider.value),
+            monthFrom: monthRange().from,
+            monthTo: monthRange().to,
+            minCommits: counts().min,
+            maxCommits: counts().max,
             fillBg: els.fillBgCheckbox.checked,
             remoteUrl: els.remoteUrlInput.value.trim(),
             targets: [...targets],
@@ -341,10 +474,11 @@
         if (state.cells.size === 0) { showToast('Draw something on the graph first!', 'error'); return; }
         const url = els.remoteUrlInput.value.trim();
         if (!url) { showToast('Enter the repository URL first', 'error'); return; }
+        if (!counts().valid) { showToast('Use a minimum of at least 1 and a maximum between the minimum and 100 commits per day', 'error'); return; }
 
         if (!confirmTimer) {
             genBtn.classList.add('confirming');
-            genBtn.textContent = `Click again to add ${els.commitCount.textContent} commits to ${url}`;
+            genBtn.textContent = `Click again to add ${els.commitCount.textContent} commits (${rangeLabel()}) to ${url}`;
             confirmTimer = setTimeout(resetGenerate, 6000);
             return;
         }
@@ -372,6 +506,18 @@
     anchor.parentNode.insertBefore(studio, anchor);
     renderChips();
     renderFiles();
+
+    // The old single "commits per cell" slider is replaced by the timeline + min/max controls.
+    const oldGroup = els.intensitySlider.closest('.form-group');
+    if (oldGroup) {
+        oldGroup.style.display = 'none';
+        oldGroup.parentNode.insertBefore(timelineBox, oldGroup);
+    } else {
+        studio.insertBefore(card('Timeline & commits', [timelineBox]), studio.firstChild);
+    }
+    els.yearSelect.addEventListener('change', refreshTimeline);
+    els.fillBgCheckbox.addEventListener('change', () => window.updateCount());
+    refreshTimeline();
 
     (async function init() {
         ui.preset.value = 'gemini';
