@@ -87,8 +87,9 @@ func SaveSettings(s Settings) error {
 // ---------------------------------------------------------------------- AI
 
 // SuggestArt asks the AI to draw prompt (optionally refining previous rows).
-func SuggestArt(ctx context.Context, cfg ai.Config, prompt, feedback string, previous []string) (ai.Art, error) {
-	return ai.GenerateArt(ctx, cfg, ai.ArtRequest{Prompt: prompt, Previous: previous, Feedback: feedback})
+// width is the number of week columns the picture may use (0 = all 53).
+func SuggestArt(ctx context.Context, cfg ai.Config, prompt, feedback string, previous []string, width int) (ai.Art, error) {
+	return ai.GenerateArt(ctx, cfg, ai.ArtRequest{Prompt: prompt, Previous: previous, Feedback: feedback, Width: width})
 }
 
 // SuggestMessages asks the AI for a pool of commit messages.
@@ -151,12 +152,25 @@ func RepoFiles(remoteURL string) (RepoInfo, error) {
 
 // GenerateRequest is everything the UI sends when "Generate commits" is pressed.
 type GenerateRequest struct {
-	Points    []ai.Cell `json:"points"`
-	Year      int       `json:"year"`
-	Intensity int       `json:"intensity"`
-	FillBg    bool      `json:"fillBg"`
-	RemoteURL string    `json:"remoteUrl"`
-	Targets   []string  `json:"targets"`
+	Points []ai.Cell `json:"points"`
+	Year   int       `json:"year"`
+	FillBg bool      `json:"fillBg"`
+
+	// Timeline: only days in MonthFrom..MonthTo (1-12) of Year get commits.
+	// Both 0 means the whole year.
+	MonthFrom int `json:"monthFrom"`
+	MonthTo   int `json:"monthTo"`
+
+	// Commits per day: shade level 1 gets MinCommits, level 4 gets MaxCommits
+	// and levels 2-3 are spread evenly in between.
+	MinCommits int `json:"minCommits"`
+	MaxCommits int `json:"maxCommits"`
+	// Intensity is the older single-number setting. It is only used when both
+	// MinCommits and MaxCommits are 0 (min 1, max Intensity).
+	Intensity int `json:"intensity"`
+
+	RemoteURL string   `json:"remoteUrl"`
+	Targets   []string `json:"targets"`
 
 	UseAI    bool      `json:"useAI"`
 	AI       ai.Config `json:"ai"`
@@ -197,7 +211,54 @@ func daySlots(day time.Time, n int) []time.Time {
 	return out
 }
 
+// MaxCommitsPerDay caps MaxCommits.
+const MaxCommitsPerDay = 100
+
+// normalize fills in defaults and rejects impossible settings.
+func (r *GenerateRequest) normalize() error {
+	if r.MinCommits == 0 && r.MaxCommits == 0 {
+		r.MinCommits = 1
+		r.MaxCommits = r.Intensity
+		if r.MaxCommits < 1 {
+			r.MaxCommits = 1
+		}
+	}
+	switch {
+	case r.MinCommits < 1:
+		return errors.New("the minimum commits per day must be at least 1")
+	case r.MaxCommits < r.MinCommits:
+		return errors.New("the maximum commits per day cannot be lower than the minimum")
+	case r.MaxCommits > MaxCommitsPerDay:
+		return fmt.Errorf("the maximum commits per day is limited to %d", MaxCommitsPerDay)
+	}
+	if r.MonthFrom == 0 && r.MonthTo == 0 {
+		r.MonthFrom, r.MonthTo = 1, 12
+	}
+	if r.MonthFrom < 1 || r.MonthTo > 12 || r.MonthFrom > r.MonthTo {
+		return errors.New("the start month must be between January and December and not after the end month")
+	}
+	return nil
+}
+
+// commitsForLevel maps a shade level (1-4) to a number of commits between min
+// (level 1) and max (level 4), rounding to the nearest whole commit.
+func commitsForLevel(level, min, max int) int {
+	if level < 1 {
+		level = 1
+	}
+	if level > 4 {
+		level = 4
+	}
+	return min + (2*(max-min)*(level-1)+3)/6
+}
+
+func (r GenerateRequest) inMonths(d time.Time) bool {
+	m := int(d.Month())
+	return m >= r.MonthFrom && m <= r.MonthTo
+}
+
 // buildDates returns every commit timestamp for the drawing, oldest first.
+// req must have been normalized.
 func buildDates(req GenerateRequest) []time.Time {
 	start := graphStart(req.Year)
 	now := nowFunc()
@@ -207,20 +268,10 @@ func buildDates(req GenerateRequest) []time.Time {
 	for _, p := range req.Points {
 		painted[[2]int{p.Week, p.Day}] = true
 		d := start.AddDate(0, 0, p.Week*7+p.Day)
-		if d.Year() != req.Year || d.After(now) {
+		if d.Year() != req.Year || !req.inMonths(d) || d.After(now) {
 			continue
 		}
-		level := p.Level
-		if level < 1 {
-			level = 1
-		}
-		if level > 4 {
-			level = 4
-		}
-		n := req.Intensity * level / 4
-		if n < 1 {
-			n = 1
-		}
+		n := commitsForLevel(p.Level, req.MinCommits, req.MaxCommits)
 		dates = append(dates, daySlots(d, n)...)
 	}
 
@@ -231,7 +282,7 @@ func buildDates(req GenerateRequest) []time.Time {
 					continue
 				}
 				d := start.AddDate(0, 0, week*7+day)
-				if d.Year() == req.Year && !d.After(now) {
+				if d.Year() == req.Year && req.inMonths(d) && !d.After(now) {
 					dates = append(dates, daySlots(d, 1)...)
 				}
 			}
@@ -277,16 +328,16 @@ func Generate(ctx context.Context, req GenerateRequest) (Result, error) {
 	if len(req.Points) == 0 {
 		return res, errors.New("draw something on the graph first")
 	}
-	if req.Intensity < 1 {
-		req.Intensity = 1
+	if err := req.normalize(); err != nil {
+		return res, err
 	}
 
 	dates := buildDates(req)
 	if len(dates) == 0 {
-		return res, errors.New("none of the drawn cells fall in the past of that year - pick an earlier year or move the drawing")
+		return res, errors.New("none of the drawn cells fall inside the selected months (or they are in the future) - widen the month range, pick an earlier year, or move the drawing")
 	}
 	if len(dates) > maxCommits {
-		return res, fmt.Errorf("that would create %d commits (limit %d) - lower \"commits per cell\"", len(dates), maxCommits)
+		return res, fmt.Errorf("that would create %d commits (limit %d) - lower the maximum commits per day or narrow the months", len(dates), maxCommits)
 	}
 
 	pool := cleanPool(req.Messages)

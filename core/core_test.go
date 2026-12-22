@@ -84,7 +84,7 @@ func baseReq(remote string, cfg ai.Config) GenerateRequest {
 			{Week: 11, Day: 3, Level: 2},
 			{Week: 12, Day: 4, Level: 1},
 		},
-		Year: year, Intensity: 8, RemoteURL: remote,
+		Year: year, MinCommits: 2, MaxCommits: 8, RemoteURL: remote,
 		UseAI: true, AI: cfg, Style: "conventional",
 		Targets: []string{"docs/my notes.md", "src/", "journal.txt"},
 	}
@@ -98,7 +98,7 @@ func TestGenerateAppendsToExistingHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 8*4/4 + 8*2/4 + 8*1/4 = 8 + 4 + 2
+	// min 2 / max 8: level 4 = 8, level 2 = 4, level 1 = 2
 	if res.Commits != 14 || res.Branch != "main" {
 		t.Fatalf("unexpected result %+v", res)
 	}
@@ -234,5 +234,125 @@ func TestDaySlotsStayInsideTheDay(t *testing.T) {
 				t.Fatalf("n=%d slot %v outside 06:00-18:00 on the day", n, d)
 			}
 		}
+	}
+}
+
+func TestCommitsForLevelSpreadsMinToMax(t *testing.T) {
+	got := []int{}
+	for lv := 1; lv <= 4; lv++ {
+		got = append(got, commitsForLevel(lv, 2, 12))
+	}
+	if got[0] != 2 || got[1] != 5 || got[2] != 9 || got[3] != 12 {
+		t.Fatalf("levels 1-4 for min 2 / max 12 = %v", got)
+	}
+	for lv := 1; lv <= 4; lv++ {
+		if n := commitsForLevel(lv, 3, 3); n != 3 {
+			t.Fatalf("min == max must be constant, level %d gave %d", lv, n)
+		}
+	}
+	if commitsForLevel(0, 2, 12) != 2 || commitsForLevel(9, 2, 12) != 12 {
+		t.Fatal("out-of-range levels must clamp to 1..4")
+	}
+}
+
+func TestNormalizeValidatesSettings(t *testing.T) {
+	ok := GenerateRequest{MinCommits: 1, MaxCommits: 5}
+	if err := ok.normalize(); err != nil || ok.MonthFrom != 1 || ok.MonthTo != 12 {
+		t.Fatalf("defaults wrong: %v %+v", err, ok)
+	}
+	legacy := GenerateRequest{Intensity: 10}
+	if err := legacy.normalize(); err != nil || legacy.MinCommits != 1 || legacy.MaxCommits != 10 {
+		t.Fatalf("legacy intensity not mapped: %v %+v", err, legacy)
+	}
+	bad := []GenerateRequest{
+		{MinCommits: 0, MaxCommits: 5},
+		{MinCommits: 6, MaxCommits: 5},
+		{MinCommits: 1, MaxCommits: MaxCommitsPerDay + 1},
+		{MinCommits: 1, MaxCommits: 5, MonthFrom: 5, MonthTo: 3},
+		{MinCommits: 1, MaxCommits: 5, MonthFrom: 0, MonthTo: 13},
+		{MinCommits: 1, MaxCommits: 5, MonthFrom: 13, MonthTo: 13},
+	}
+	for i, r := range bad {
+		if err := r.normalize(); err == nil {
+			t.Errorf("case %d should have been rejected: %+v", i, r)
+		}
+	}
+}
+
+func TestMonthRangeLimitsCommitsAndBackground(t *testing.T) {
+	year := time.Now().Year() - 1
+	var pts []ai.Cell
+	for w := 0; w < ai.GridWeeks; w++ {
+		pts = append(pts, ai.Cell{Week: w, Day: 3, Level: 4})
+	}
+	req := GenerateRequest{Points: pts, Year: year, MinCommits: 1, MaxCommits: 4, MonthFrom: 10, MonthTo: 12, FillBg: true}
+	if err := req.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	dates := buildDates(req)
+	if len(dates) == 0 {
+		t.Fatal("no dates")
+	}
+	painted, bg := 0, 0
+	for _, d := range dates {
+		if d.Year() != year || d.Month() < 10 {
+			t.Fatalf("commit outside Oct-Dec %d: %v", year, d)
+		}
+		if d.Weekday() == time.Wednesday {
+			painted++
+		} else {
+			bg++
+		}
+	}
+	// Wednesdays in Oct-Dec get MaxCommits each; every other day gets one.
+	wednesdays := 0
+	days := 0
+	for d := time.Date(year, 10, 1, 0, 0, 0, 0, time.UTC); d.Year() == year; d = d.AddDate(0, 0, 1) {
+		days++
+		if d.Weekday() == time.Wednesday {
+			wednesdays++
+		}
+	}
+	if painted != wednesdays*4 || bg != days-wednesdays {
+		t.Fatalf("painted=%d (want %d) background=%d (want %d)", painted, wednesdays*4, bg, days-wednesdays)
+	}
+}
+
+func TestGenerateRespectsMonthsAndMinMax(t *testing.T) {
+	remote, bare := seedRemote(t)
+	year := time.Now().Year() - 1
+	start := graphStart(year)
+	// week 6 is in February, week 40 in October.
+	if m := start.AddDate(0, 0, 6*7+3).Month(); m != time.February {
+		t.Fatalf("test assumption broken: week 6 is %v", m)
+	}
+	req := GenerateRequest{
+		Points: []ai.Cell{{Week: 6, Day: 3, Level: 4}, {Week: 40, Day: 3, Level: 4}, {Week: 7, Day: 3, Level: 1}},
+		Year:   year, MonthFrom: 1, MonthTo: 3, MinCommits: 3, MaxCommits: 9, RemoteURL: remote,
+		Targets: []string{"src/"},
+	}
+	res, err := Generate(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Commits != 9+3 {
+		t.Fatalf("expected 9 (level 4) + 3 (level 1) commits, got %d", res.Commits)
+	}
+	months := run(t, bare, "log", "-12", "--format=%ad", "--date=format:%m", "main")
+	for _, m := range strings.Fields(months) {
+		if m != "02" {
+			t.Fatalf("generated commit outside Jan-Mar: month %s\n%s", m, months)
+		}
+	}
+
+	// A range that contains none of the drawn cells is a clear error and
+	// does not touch the remote.
+	before := run(t, bare, "rev-parse", "main")
+	req.MonthFrom, req.MonthTo = 11, 12
+	if _, err := Generate(context.Background(), req); err == nil || !strings.Contains(err.Error(), "selected months") {
+		t.Fatalf("expected a month-range error, got %v", err)
+	}
+	if after := run(t, bare, "rev-parse", "main"); after != before {
+		t.Fatal("remote changed on a rejected request")
 	}
 }
