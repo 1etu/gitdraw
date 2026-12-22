@@ -56,7 +56,8 @@ func (a *App) SaveAISettings(settingsJSON string) string {
 	return reply(map[string]bool{"ok": true}, core.SaveSettings(s))
 }
 
-func (a *App) AIDrawArt(cfgJSON, prompt, feedback, previousJSON string) string {
+// width is how many week columns the picture may use (the selected months).
+func (a *App) AIDrawArt(cfgJSON, prompt, feedback, previousJSON string, width int) string {
 	var cfg ai.Config
 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
 		return "error: invalid AI settings"
@@ -67,7 +68,7 @@ func (a *App) AIDrawArt(cfgJSON, prompt, feedback, previousJSON string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
-	art, err := core.SuggestArt(ctx, cfg, prompt, feedback, previous)
+	art, err := core.SuggestArt(ctx, cfg, prompt, feedback, previous, width)
 	if err != nil {
 		return "error: " + err.Error()
 	}

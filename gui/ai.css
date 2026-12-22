@@ -33,3 +33,5 @@
 .ai-file .dir { color: var(--color-accent-fg); }
 .ai-studio details > summary { cursor: pointer; font-size: 12px; color: var(--color-fg-muted); margin-top: 8px; }
 .btn.confirming { background: var(--color-attention-fg); border-color: var(--color-attention-fg); color: #0d1117; }
+.cell.gd-out { opacity: .15; pointer-events: none; }
+.ai-num { flex: none !important; width: 90px; min-width: 70px !important; }
