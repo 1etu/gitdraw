@@ -63,7 +63,7 @@ func printHelp() {
 }
 
 func printVersion() {
-	fmt.Println("gitdraw v1.0.0")
+	fmt.Println("gitdraw v1.0.5")
 }
 
 func runCLI() {
