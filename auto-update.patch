@@ -1,0 +1,284 @@
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index d68225f..f389c51 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -31,13 +31,13 @@ jobs:
+       - name: Setup Go
+         uses: actions/setup-go@v5
+         with:
+-          go-version: '1.21'
++          go-version-file: go.mod
+ 
+       - name: Install Wails
+-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
++        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
+ 
+       - name: Build GUI
+-        run: wails build -tags gui -platform ${{ matrix.platform }}
++        run: wails build -tags gui -platform ${{ matrix.platform }} -ldflags "-X main.version=${{ github.ref_name }}"
+ 
+       - name: Package macOS
+         if: runner.os == 'macOS'
+@@ -85,7 +85,7 @@ jobs:
+       - name: Setup Go
+         uses: actions/setup-go@v5
+         with:
+-          go-version: '1.21'
++          go-version-file: go.mod
+ 
+       - name: Build CLI
+         env:
+diff --git a/gui.go b/gui.go
+index 3d20729..2938d6b 100644
+--- a/gui.go
++++ b/gui.go
+@@ -33,6 +33,7 @@ func NewApp() *App {
+ 
+ func (a *App) startup(ctx context.Context) {
+ 	a.ctx = ctx
++	cleanupOldBinary()
+ }
+ 
+ type Point struct {
+@@ -358,7 +359,7 @@ func printHelpGUI() {
+ }
+ 
+ func printVersionGUI() {
+-	fmt.Println("gitdraw v1.0.0")
++	fmt.Println("gitdraw " + version)
+ }
+ 
+ func runGUI() {
+diff --git a/gui/index.html b/gui/index.html
+index 23cdf2b..0e457fd 100644
+--- a/gui/index.html
++++ b/gui/index.html
+@@ -849,5 +849,6 @@
+ 
+         init();
+     </script>
++    <script src="update.js"></script>
+ </body>
+ </html>
+diff --git a/gui/update.js b/gui/update.js
+new file mode 100644
+index 0000000..127232b
+--- /dev/null
++++ b/gui/update.js
+@@ -0,0 +1,38 @@
++window.addEventListener('load', async () => {
++    let info;
++    try {
++        info = await window.go.main.App.CheckUpdate();
++    } catch (e) {
++        return; // offline: stay quiet
++    }
++    if (!info.available) return;
++
++    const bar = document.createElement('div');
++    bar.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:9999;padding:12px 16px;' +
++        'background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:8px;';
++    const text = document.createElement('span');
++    text.textContent = 'New version ' + info.latest + ' available ';
++    const update = document.createElement('button');
++    update.textContent = info.canAuto ? 'Update now' : 'Download';
++    const later = document.createElement('button');
++    later.textContent = 'Later';
++    later.onclick = () => bar.remove();
++
++    update.onclick = async () => {
++        if (!info.canAuto) {
++            window.runtime.BrowserOpenURL(info.pageUrl);
++            return;
++        }
++        update.disabled = later.disabled = true;
++        text.textContent = 'Updating… the app will restart ';
++        try {
++            await window.go.main.App.InstallUpdate();
++        } catch (e) {
++            text.textContent = 'Update failed: ' + e + ' ';
++            update.disabled = later.disabled = false;
++        }
++    };
++
++    bar.append(text, update, ' ', later);
++    document.body.appendChild(bar);
++});
+diff --git a/updater.go b/updater.go
+new file mode 100644
+index 0000000..f72ccb2
+--- /dev/null
++++ b/updater.go
+@@ -0,0 +1,172 @@
++//go:build gui
++
++package main
++
++import (
++	"archive/zip"
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"os/exec"
++	"runtime"
++	"strconv"
++	"strings"
++	"time"
++
++	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
++)
++
++// set at build time: -ldflags "-X main.version=v1.2.0"
++var version = "dev"
++
++const (
++	latestURL = "https://api.github.com/repos/ankitbhagat2063/gitdraw/releases/latest"
++	assetName = "GitDraw-Windows-x64.zip"
++)
++
++type UpdateInfo struct {
++	Available bool   `json:"available"`
++	Current   string `json:"current"`
++	Latest    string `json:"latest"`
++	CanAuto   bool   `json:"canAuto"`
++	PageURL   string `json:"pageUrl"`
++}
++
++type release struct {
++	TagName string `json:"tag_name"`
++	HTMLURL string `json:"html_url"`
++	Assets  []struct {
++		Name   string `json:"name"`
++		URL    string `json:"browser_download_url"`
++		Digest string `json:"digest"`
++	} `json:"assets"`
++}
++
++func download(url string) ([]byte, error) {
++	client := &http.Client{Timeout: 5 * time.Minute}
++	res, err := client.Get(url)
++	if err != nil {
++		return nil, err
++	}
++	defer res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("server returned %s", res.Status)
++	}
++	return io.ReadAll(io.LimitReader(res.Body, 200<<20))
++}
++
++func fetchLatest() (*release, error) {
++	data, err := download(latestURL)
++	if err != nil {
++		return nil, err
++	}
++	var r release
++	if err := json.Unmarshal(data, &r); err != nil {
++		return nil, err
++	}
++	return &r, nil
++}
++
++func newer(latest, current string) bool {
++	parse := func(v string) (n [3]int) {
++		for i, part := range strings.SplitN(strings.TrimLeft(v, "vV"), ".", 3) {
++			n[i], _ = strconv.Atoi(part)
++		}
++		return
++	}
++	l, c := parse(latest), parse(current)
++	for i := range l {
++		if l[i] != c[i] {
++			return l[i] > c[i]
++		}
++	}
++	return false
++}
++
++func (a *App) CheckUpdate() (UpdateInfo, error) {
++	info := UpdateInfo{Current: version}
++	if version == "dev" {
++		return info, nil
++	}
++	r, err := fetchLatest()
++	if err != nil {
++		return info, err
++	}
++	info.Latest, info.PageURL = r.TagName, r.HTMLURL
++	info.Available = newer(r.TagName, version)
++	info.CanAuto = runtime.GOOS == "windows" && runtime.GOARCH == "amd64"
++	return info, nil
++}
++
++// InstallUpdate swaps the running .exe for the latest one and restarts.
++func (a *App) InstallUpdate() error {
++	r, err := fetchLatest()
++	if err != nil {
++		return err
++	}
++	var url, digest string
++	for _, as := range r.Assets {
++		if as.Name == assetName {
++			url, digest = as.URL, as.Digest
++		}
++	}
++	if url == "" {
++		return errors.New("release has no " + assetName)
++	}
++	data, err := download(url)
++	if err != nil {
++		return err
++	}
++	sum := sha256.Sum256(data)
++	if digest != "sha256:"+hex.EncodeToString(sum[:]) {
++		return errors.New("download failed verification")
++	}
++	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
++	if err != nil {
++		return err
++	}
++	f, err := zr.Open("GitDraw.exe")
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	bin, err := io.ReadAll(f)
++	if err != nil {
++		return err
++	}
++
++	exe, err := os.Executable()
++	if err != nil {
++		return err
++	}
++	next, old := exe+".new", exe+".old"
++	if err := os.WriteFile(next, bin, 0o755); err != nil {
++		return err
++	}
++	os.Remove(old)
++	// Windows lets you rename a running .exe, but not overwrite it.
++	if err := os.Rename(exe, old); err != nil {
++		return err
++	}
++	if err := os.Rename(next, exe); err != nil {
++		os.Rename(old, exe)
++		return err
++	}
++	if err := exec.Command(exe).Start(); err != nil {
++		return err
++	}
++	wruntime.Quit(a.ctx)
++	return nil
++}
++
++func cleanupOldBinary() {
++	if exe, err := os.Executable(); err == nil {
++		os.Remove(exe + ".old")
++	}
++}
