@@ -1,40 +1,95 @@
-name: Build Windows app
+name: Build and release desktop app
 
-# Builds a ready-to-run GitDraw.exe on every push to the AI branch.
-# Download it from the run's "Artifacts" section on the Actions tab.
+# Every push to feature/ai-studio tests, builds and releases a new version.
 on:
   push:
     branches: [feature/ai-studio]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply pending patch
+        if: hashFiles('.github/pending.patch') != ''
+        run: |
+          git apply .github/pending.patch
+          git rm -q .github/pending.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -qam "feat: date range selection and auto-update"
+          git push
+      - id: head
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
-      - name: Configure git identity for tests
-        run: |
+      - run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.com"
-      - name: Test
-        run: go test ./ai/ ./git/ ./core/
+          go test ./ai/ ./git/ ./core/
 
-  build-windows:
-    needs: test
-    runs-on: windows-latest
+  build:
+    needs: [prepare, test]
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, platform: windows/amd64, name: Windows-x64 }
+          - { os: macos-latest, platform: darwin/arm64, name: macOS-AppleSilicon }
+          - { os: macos-latest, platform: darwin/amd64, name: macOS-Intel }
+          - { os: ubuntu-22.04, platform: linux/amd64, name: Linux-x64 }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
-      - name: Install Wails
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
-      - name: Build GUI
-        run: wails build -tags gui -platform windows/amd64
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.0-dev
+      - run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
+      - run: wails build -tags gui -platform ${{ matrix.platform }} -ldflags "-X main.version=v1.2.${{ github.run_number }}"
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path build/bin/GitDraw.exe -DestinationPath GitDraw-${{ matrix.name }}.zip
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent build/bin/*.app GitDraw-${{ matrix.name }}.zip
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: zip -j GitDraw-${{ matrix.name }}.zip build/bin/GitDraw
       - uses: actions/upload-artifact@v4
         with:
-          name: GitDraw-Windows-x64
-          path: build/bin/GitDraw.exe
+          name: GitDraw-${{ matrix.name }}
+          path: GitDraw-${{ matrix.name }}.zip
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v1.2.${{ github.run_number }}" dist/*.zip --repo "${{ github.repository }}" --target "${{ needs.prepare.outputs.sha }}" --title "GitDraw v1.2.${{ github.run_number }}" --generate-notes --latest
