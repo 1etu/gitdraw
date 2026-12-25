@@ -1,0 +1,278 @@
+diff --git a/AI_FEATURES.md b/AI_FEATURES.md
+index 1be2a71..1188d10 100644
+--- a/AI_FEATURES.md
++++ b/AI_FEATURES.md
+@@ -4,7 +4,7 @@ Extra features on top of gitdraw, all in the desktop app:
+ 
+ * **Draw with AI** - describe a picture; the model returns a 7x53 grid that is painted on the graph. Use *Refine* to change it, or edit by hand.
+ * **AI commit messages** - give a short bio and a style; one request writes a pool of messages that is shuffled across all commits. You can edit them before pushing.
+-* **Timeline** - besides the year, choose a month range (for example Jan-Mar of one year, or Oct-Dec). Only days inside the range get commits; the other cells are greyed out. The AI draws on just the active week columns, so a short range gives it a narrower canvas to fill.
++* **Timeline** - besides the year, choose a start and end date (or a quarter shortcut such as Jan-Mar). Only days inside the range get commits; the other cells are greyed out. The AI draws on just the active week columns, so a short range gives it a narrower canvas to fill.
+ * **Min-max commits per day** - the lightest shade gets your minimum, the darkest your maximum, and the two shades between are spread evenly (for example min 3 / max 12 gives 3, 6, 9, 12). The live counter and the preview line show exactly what will be created.
+ * **Existing repositories** - commits are appended on top of the current branch. History is never rewritten and nothing is force-pushed. If the push is rejected, nothing is overwritten.
+ * **Files & folders** - pick which files/folders the commits touch.
+diff --git a/core/core.go b/core/core.go
+index d5a0229..d5e1b84 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -160,6 +160,9 @@ type GenerateRequest struct {
+ 	// Both 0 means the whole year.
+ 	MonthFrom int `json:"monthFrom"`
+ 	MonthTo   int `json:"monthTo"`
++	// Optional exact limits (YYYY-MM-DD, inclusive). Empty means no limit.
++	StartDate string `json:"startDate"`
++	EndDate   string `json:"endDate"`
+ 
+ 	// Commits per day: shade level 1 gets MinCommits, level 4 gets MaxCommits
+ 	// and levels 2-3 are spread evenly in between.
+@@ -234,6 +237,14 @@ func (r *GenerateRequest) normalize() error {
+ 	if r.MonthFrom == 0 && r.MonthTo == 0 {
+ 		r.MonthFrom, r.MonthTo = 1, 12
+ 	}
++	for _, v := range []string{r.StartDate, r.EndDate} {
++		if _, err := time.Parse("2006-01-02", v); v != "" && err != nil {
++			return errors.New("dates must be in YYYY-MM-DD form")
++		}
++	}
++	if r.StartDate != "" && r.EndDate != "" && r.StartDate > r.EndDate {
++		return errors.New("the start date must not be after the end date")
++	}
+ 	if r.MonthFrom < 1 || r.MonthTo > 12 || r.MonthFrom > r.MonthTo {
+ 		return errors.New("the start month must be between January and December and not after the end month")
+ 	}
+@@ -253,6 +264,10 @@ func commitsForLevel(level, min, max int) int {
+ }
+ 
+ func (r GenerateRequest) inMonths(d time.Time) bool {
++	day := d.Format("2006-01-02")
++	if (r.StartDate != "" && day < r.StartDate) || (r.EndDate != "" && day > r.EndDate) {
++		return false
++	}
+ 	m := int(d.Month())
+ 	return m >= r.MonthFrom && m <= r.MonthTo
+ }
+@@ -334,10 +349,10 @@ func Generate(ctx context.Context, req GenerateRequest) (Result, error) {
+ 
+ 	dates := buildDates(req)
+ 	if len(dates) == 0 {
+-		return res, errors.New("none of the drawn cells fall inside the selected months (or they are in the future) - widen the month range, pick an earlier year, or move the drawing")
++		return res, errors.New("none of the drawn cells fall inside the selected dates (or they are in the future) - widen the date range, pick an earlier year, or move the drawing")
+ 	}
+ 	if len(dates) > maxCommits {
+-		return res, fmt.Errorf("that would create %d commits (limit %d) - lower the maximum commits per day or narrow the months", len(dates), maxCommits)
++		return res, fmt.Errorf("that would create %d commits (limit %d) - lower the maximum commits per day or narrow the date range", len(dates), maxCommits)
+ 	}
+ 
+ 	pool := cleanPool(req.Messages)
+diff --git a/core/core_test.go b/core/core_test.go
+index b5e1f82..ec3fd77 100644
+--- a/core/core_test.go
++++ b/core/core_test.go
+@@ -349,10 +349,25 @@ func TestGenerateRespectsMonthsAndMinMax(t *testing.T) {
+ 	// does not touch the remote.
+ 	before := run(t, bare, "rev-parse", "main")
+ 	req.MonthFrom, req.MonthTo = 11, 12
+-	if _, err := Generate(context.Background(), req); err == nil || !strings.Contains(err.Error(), "selected months") {
++	if _, err := Generate(context.Background(), req); err == nil || !strings.Contains(err.Error(), "selected dates") {
+ 		t.Fatalf("expected a month-range error, got %v", err)
+ 	}
+ 	if after := run(t, bare, "rev-parse", "main"); after != before {
+ 		t.Fatal("remote changed on a rejected request")
+ 	}
+ }
++
++func TestDateRangeIsInclusive(t *testing.T) {
++	req := GenerateRequest{Year: 2024, MinCommits: 1, MaxCommits: 1, FillBg: true, StartDate: "2024-03-05", EndDate: "2024-03-07"}
++	if err := req.normalize(); err != nil {
++		t.Fatal(err)
++	}
++	dates := buildDates(req)
++	if len(dates) != 3 || dates[0].Day() != 5 || dates[2].Day() != 7 {
++		t.Fatalf("got %v", dates)
++	}
++	req.StartDate = "2024-03-08"
++	if err := req.normalize(); err == nil {
++		t.Fatal("expected an error for start after end")
++	}
++}
+diff --git a/gui.go b/gui.go
+index 9d09401..14ee5b9 100644
+--- a/gui.go
++++ b/gui.go
+@@ -33,6 +33,7 @@ func NewApp() *App {
+ 
+ func (a *App) startup(ctx context.Context) {
+ 	a.ctx = ctx
++	cleanupOldBinary()
+ }
+ 
+ type Point struct {
+@@ -358,7 +359,7 @@ func printHelpGUI() {
+ }
+ 
+ func printVersionGUI() {
+-	fmt.Println("gitdraw v1.0.5")
++	fmt.Println("gitdraw " + version)
+ }
+ 
+ func runGUI() {
+diff --git a/gui/ai.js b/gui/ai.js
+index c2b2716..49a7080 100644
+--- a/gui/ai.js
++++ b/gui/ai.js
+@@ -114,15 +114,13 @@
+     ]);
+ 
+     // ---------------------------------------------------------- timeline
+-    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+     const DEFAULT_MIN = 3;
+     const DEFAULT_MAX = 12;
+     const meta = [];                  // meta[week * 7 + day] = { ok, past }
+     let win = { first: 0, last: 52 }; // active week columns for the chosen months
+ 
+-    ui.monthFrom = el('select', { class: 'select' }, MONTHS.map((m, i) => el('option', { value: String(i + 1), text: m })));
+-    ui.monthTo = el('select', { class: 'select' }, MONTHS.map((m, i) => el('option', { value: String(i + 1), text: m })));
+-    ui.monthTo.value = '12';
++    ui.dateFrom = el('input', { class: 'input', type: 'date', 'aria-label': 'Start date', style: 'color-scheme:dark' });
++    ui.dateTo = el('input', { class: 'input', type: 'date', 'aria-label': 'End date', style: 'color-scheme:dark' });
+     ui.minC = el('input', { class: 'input ai-num', type: 'number', min: '1', max: '100', value: String(DEFAULT_MIN) });
+     ui.maxC = el('input', { class: 'input ai-num', type: 'number', min: '1', max: '100', value: String(DEFAULT_MAX) });
+     ui.rangeInfo = el('p', { class: 'form-hint' });
+@@ -131,8 +129,9 @@
+     ui.clearOutside = el('button', { class: 'btn btn-sm', text: 'Remove cells outside the range', style: 'display:none', onclick: clearOutsideCells });
+ 
+     const currentYear = () => parseInt(els.yearSelect.value);
+-    const monthRange = () => ({ from: parseInt(ui.monthFrom.value), to: parseInt(ui.monthTo.value) });
+-    const rangeLabel = () => { const r = monthRange(); return `${MONTHS[r.from - 1]}-${MONTHS[r.to - 1]} ${currentYear()}`; };
++    const dateRange = () => ({ from: ui.dateFrom.value, to: ui.dateTo.value });
++    const iso = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
++    const rangeLabel = () => `${ui.dateFrom.value} to ${ui.dateTo.value}`;
+ 
+     function counts() {
+         const min = parseInt(ui.minC.value);
+@@ -149,13 +148,13 @@
+ 
+     function refreshTimeline() {
+         const y = currentYear();
+-        const { from, to } = monthRange();
++        const { from, to } = dateRange();
+         let first = -1, last = -1;
+         document.querySelectorAll('.cell').forEach(cell => {
+             const w = parseInt(cell.dataset.week), d = parseInt(cell.dataset.day);
+             const date = getDateForCell(w, d);
+-            const m = date.getMonth() + 1;
+-            const ok = date.getFullYear() === y && m >= from && m <= to;
++            const day = iso(date);
++            const ok = date.getFullYear() === y && day >= from && day <= to;
+             meta[w * 7 + d] = { ok, past: Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), 12) <= Date.now() };
+             cell.classList.toggle('gd-out', !ok);
+             if (ok) { if (first < 0 || w < first) first = w; if (w > last) last = w; }
+@@ -204,31 +203,49 @@
+         window.updateCount();
+     }
+ 
+-    function setMonths(from, to) {
+-        ui.monthFrom.value = String(from);
+-        ui.monthTo.value = String(to);
++    function setRange(from, to) {
++        ui.dateFrom.value = from;
++        ui.dateTo.value = to;
+         refreshTimeline();
+     }
+ 
+-    ui.monthFrom.addEventListener('change', () => {
+-        if (parseInt(ui.monthFrom.value) > parseInt(ui.monthTo.value)) ui.monthTo.value = ui.monthFrom.value;
+-        refreshTimeline();
+-    });
+-    ui.monthTo.addEventListener('change', () => {
+-        if (parseInt(ui.monthTo.value) < parseInt(ui.monthFrom.value)) ui.monthFrom.value = ui.monthTo.value;
++    // Keep both dates inside the chosen year. "changed" wins if they cross.
++    function fixRange(changed) {
++        const y = currentYear(), min = `${y}-01-01`, max = `${y}-12-31`;
++        [[ui.dateFrom, min], [ui.dateTo, max]].forEach(([input, fallback]) => {
++            input.min = min;
++            input.max = max;
++            if (!input.value || input.value < min || input.value > max) input.value = fallback;
++        });
++        if (ui.dateFrom.value > ui.dateTo.value) {
++            (changed === ui.dateTo ? ui.dateFrom : ui.dateTo).value = changed.value;
++        }
+         refreshTimeline();
+-    });
++    }
++
++    // On a year change, keep the same month and day in the new year.
++    function moveRangeToYear() {
++        const y = currentYear();
++        [ui.dateFrom, ui.dateTo].forEach(input => {
++            input.min = input.max = '';
++            if (input.value) input.value = `${y}-${input.value.slice(5).replace('02-29', '02-28')}`;
++        });
++        fixRange(ui.dateFrom);
++    }
++
++    ui.dateFrom.addEventListener('change', () => fixRange(ui.dateFrom));
++    ui.dateTo.addEventListener('change', () => fixRange(ui.dateTo));
+     ui.minC.addEventListener('input', refreshTimeline);
+     ui.maxC.addEventListener('input', refreshTimeline);
+ 
+     const rangeChips = el('div', { class: 'ai-chips' }, [
+-        ['Full year', 1, 12], ['Jan-Mar', 1, 3], ['Apr-Jun', 4, 6], ['Jul-Sep', 7, 9], ['Oct-Dec', 10, 12]
+-    ].map(([label, a, b]) => el('span', { class: 'ai-chip', text: label, onclick: () => setMonths(a, b) })));
++        ['Full year', '01-01', '12-31'], ['Jan-Mar', '01-01', '03-31'], ['Apr-Jun', '04-01', '06-30'], ['Jul-Sep', '07-01', '09-30'], ['Oct-Dec', '10-01', '12-31']
++    ].map(([label, a, b]) => el('span', { class: 'ai-chip', text: label, onclick: () => setRange(`${currentYear()}-${a}`, `${currentYear()}-${b}`) })));
+ 
+     const timelineBox = el('div', {}, [
+         el('div', { class: 'form-group' }, [
+             el('label', { text: 'Timeline' }),
+-            el('div', { class: 'ai-row' }, [el('span', { class: 'form-hint', text: 'From' }), ui.monthFrom, el('span', { class: 'form-hint', text: 'to' }), ui.monthTo]),
++            el('div', { class: 'ai-row' }, [el('span', { class: 'form-hint', text: 'From' }), ui.dateFrom, el('span', { class: 'form-hint', text: 'to' }), ui.dateTo]),
+             rangeChips, ui.rangeInfo, ui.rangeWarn, ui.clearOutside
+         ]),
+         el('div', { class: 'form-group' }, [
+@@ -439,8 +456,8 @@
+         return {
+             points,
+             year: parseInt(els.yearSelect.value),
+-            monthFrom: monthRange().from,
+-            monthTo: monthRange().to,
++            startDate: dateRange().from,
++            endDate: dateRange().to,
+             minCommits: counts().min,
+             maxCommits: counts().max,
+             fillBg: els.fillBgCheckbox.checked,
+@@ -515,9 +532,9 @@
+     } else {
+         studio.insertBefore(card('Timeline & commits', [timelineBox]), studio.firstChild);
+     }
+-    els.yearSelect.addEventListener('change', refreshTimeline);
++    els.yearSelect.addEventListener('change', moveRangeToYear);
+     els.fillBgCheckbox.addEventListener('change', () => window.updateCount());
+-    refreshTimeline();
++    fixRange(ui.dateFrom);
+ 
+     (async function init() {
+         ui.preset.value = 'gemini';
+diff --git a/gui_ai.go b/gui_ai.go
+index d68e659..cb8cd90 100644
+--- a/gui_ai.go
++++ b/gui_ai.go
+@@ -24,6 +24,9 @@ const injectUI = `(function () {
+   var s = document.createElement('script');
+   s.src = 'ai.js';
+   document.body.appendChild(s);
++  var u = document.createElement('script');
++  u.src = 'update.js';
++  document.body.appendChild(u);
+ })();`
+ 
+ func (a *App) domReady(ctx context.Context) {
+@@ -56,7 +59,7 @@ func (a *App) SaveAISettings(settingsJSON string) string {
+ 	return reply(map[string]bool{"ok": true}, core.SaveSettings(s))
+ }
+ 
+-// width is how many week columns the picture may use (the selected months).
++// width is how many week columns the picture may use (the selected dates).
+ func (a *App) AIDrawArt(cfgJSON, prompt, feedback, previousJSON string, width int) string {
+ 	var cfg ai.Config
+ 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
