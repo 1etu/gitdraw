@@ -52,8 +52,6 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, platform: windows/amd64, name: Windows-x64 }
-          - { os: macos-latest, platform: darwin/arm64, name: macOS-AppleSilicon }
-          - { os: macos-latest, platform: darwin/amd64, name: macOS-Intel }
           - { os: ubuntu-22.04, platform: linux/amd64, name: Linux-x64 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -71,9 +69,6 @@ jobs:
       - name: Package Windows
         if: runner.os == 'Windows'
         run: Compress-Archive -Path build/bin/GitDraw.exe -DestinationPath GitDraw-${{ matrix.name }}.zip
-      - name: Package macOS
-        if: runner.os == 'macOS'
-        run: ditto -c -k --keepParent build/bin/*.app GitDraw-${{ matrix.name }}.zip
       - name: Package Linux
         if: runner.os == 'Linux'
         run: zip -j GitDraw-${{ matrix.name }}.zip build/bin/GitDraw
@@ -93,3 +88,29 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "v1.2.${{ github.run_number }}" dist/*.zip --repo "${{ github.repository }}" --target "${{ needs.prepare.outputs.sha }}" --title "GitDraw v1.2.${{ github.run_number }}" --generate-notes --latest
+
+  # Runs after the release, so a Mac runner shortage can't block Windows and Linux.
+  # If it fails, use "Re-run failed jobs" later to add the Mac downloads.
+  macos:
+    needs: [prepare, release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin/arm64, name: macOS-AppleSilicon }
+          - { platform: darwin/amd64, name: macOS-Intel }
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
+      - run: wails build -tags gui -platform ${{ matrix.platform }} -ldflags "-X main.version=v1.2.${{ github.run_number }}"
+      - run: ditto -c -k --keepParent build/bin/*.app GitDraw-${{ matrix.name }}.zip
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v1.2.${{ github.run_number }}" GitDraw-${{ matrix.name }}.zip --repo "${{ github.repository }}" --clobber
+        
