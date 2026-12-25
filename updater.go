@@ -98,7 +98,12 @@ func (a *App) CheckUpdate() (UpdateInfo, error) {
 		return info, err
 	}
 	info.Latest = r.TagName
-	info.Available = newer(r.TagName, version)
+	// Mac downloads can arrive later than the release, so check ours is there.
+	for _, as := range r.Assets {
+		if as.Name == assetNames[runtime.GOOS+"/"+runtime.GOARCH] {
+			info.Available = newer(r.TagName, version)
+		}
+	}
 	return info, nil
 }
 
