@@ -349,10 +349,25 @@ func TestGenerateRespectsMonthsAndMinMax(t *testing.T) {
 	// does not touch the remote.
 	before := run(t, bare, "rev-parse", "main")
 	req.MonthFrom, req.MonthTo = 11, 12
-	if _, err := Generate(context.Background(), req); err == nil || !strings.Contains(err.Error(), "selected months") {
+	if _, err := Generate(context.Background(), req); err == nil || !strings.Contains(err.Error(), "selected dates") {
 		t.Fatalf("expected a month-range error, got %v", err)
 	}
 	if after := run(t, bare, "rev-parse", "main"); after != before {
 		t.Fatal("remote changed on a rejected request")
+	}
+}
+
+func TestDateRangeIsInclusive(t *testing.T) {
+	req := GenerateRequest{Year: 2024, MinCommits: 1, MaxCommits: 1, FillBg: true, StartDate: "2024-03-05", EndDate: "2024-03-07"}
+	if err := req.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	dates := buildDates(req)
+	if len(dates) != 3 || dates[0].Day() != 5 || dates[2].Day() != 7 {
+		t.Fatalf("got %v", dates)
+	}
+	req.StartDate = "2024-03-08"
+	if err := req.normalize(); err == nil {
+		t.Fatal("expected an error for start after end")
 	}
 }

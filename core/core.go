@@ -160,6 +160,9 @@ type GenerateRequest struct {
 	// Both 0 means the whole year.
 	MonthFrom int `json:"monthFrom"`
 	MonthTo   int `json:"monthTo"`
+	// Optional exact limits (YYYY-MM-DD, inclusive). Empty means no limit.
+	StartDate string `json:"startDate"`
+	EndDate   string `json:"endDate"`
 
 	// Commits per day: shade level 1 gets MinCommits, level 4 gets MaxCommits
 	// and levels 2-3 are spread evenly in between.
@@ -234,6 +237,14 @@ func (r *GenerateRequest) normalize() error {
 	if r.MonthFrom == 0 && r.MonthTo == 0 {
 		r.MonthFrom, r.MonthTo = 1, 12
 	}
+	for _, v := range []string{r.StartDate, r.EndDate} {
+		if _, err := time.Parse("2006-01-02", v); v != "" && err != nil {
+			return errors.New("dates must be in YYYY-MM-DD form")
+		}
+	}
+	if r.StartDate != "" && r.EndDate != "" && r.StartDate > r.EndDate {
+		return errors.New("the start date must not be after the end date")
+	}
 	if r.MonthFrom < 1 || r.MonthTo > 12 || r.MonthFrom > r.MonthTo {
 		return errors.New("the start month must be between January and December and not after the end month")
 	}
@@ -253,6 +264,10 @@ func commitsForLevel(level, min, max int) int {
 }
 
 func (r GenerateRequest) inMonths(d time.Time) bool {
+	day := d.Format("2006-01-02")
+	if (r.StartDate != "" && day < r.StartDate) || (r.EndDate != "" && day > r.EndDate) {
+		return false
+	}
 	m := int(d.Month())
 	return m >= r.MonthFrom && m <= r.MonthTo
 }
@@ -334,10 +349,10 @@ func Generate(ctx context.Context, req GenerateRequest) (Result, error) {
 
 	dates := buildDates(req)
 	if len(dates) == 0 {
-		return res, errors.New("none of the drawn cells fall inside the selected months (or they are in the future) - widen the month range, pick an earlier year, or move the drawing")
+		return res, errors.New("none of the drawn cells fall inside the selected dates (or they are in the future) - widen the date range, pick an earlier year, or move the drawing")
 	}
 	if len(dates) > maxCommits {
-		return res, fmt.Errorf("that would create %d commits (limit %d) - lower the maximum commits per day or narrow the months", len(dates), maxCommits)
+		return res, fmt.Errorf("that would create %d commits (limit %d) - lower the maximum commits per day or narrow the date range", len(dates), maxCommits)
 	}
 
 	pool := cleanPool(req.Messages)

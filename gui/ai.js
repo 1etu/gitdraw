@@ -114,15 +114,13 @@
     ]);
 
     // ---------------------------------------------------------- timeline
-    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const DEFAULT_MIN = 3;
     const DEFAULT_MAX = 12;
     const meta = [];                  // meta[week * 7 + day] = { ok, past }
     let win = { first: 0, last: 52 }; // active week columns for the chosen months
 
-    ui.monthFrom = el('select', { class: 'select' }, MONTHS.map((m, i) => el('option', { value: String(i + 1), text: m })));
-    ui.monthTo = el('select', { class: 'select' }, MONTHS.map((m, i) => el('option', { value: String(i + 1), text: m })));
-    ui.monthTo.value = '12';
+    ui.dateFrom = el('input', { class: 'input', type: 'date', 'aria-label': 'Start date', style: 'color-scheme:dark' });
+    ui.dateTo = el('input', { class: 'input', type: 'date', 'aria-label': 'End date', style: 'color-scheme:dark' });
     ui.minC = el('input', { class: 'input ai-num', type: 'number', min: '1', max: '100', value: String(DEFAULT_MIN) });
     ui.maxC = el('input', { class: 'input ai-num', type: 'number', min: '1', max: '100', value: String(DEFAULT_MAX) });
     ui.rangeInfo = el('p', { class: 'form-hint' });
@@ -131,8 +129,9 @@
     ui.clearOutside = el('button', { class: 'btn btn-sm', text: 'Remove cells outside the range', style: 'display:none', onclick: clearOutsideCells });
 
     const currentYear = () => parseInt(els.yearSelect.value);
-    const monthRange = () => ({ from: parseInt(ui.monthFrom.value), to: parseInt(ui.monthTo.value) });
-    const rangeLabel = () => { const r = monthRange(); return `${MONTHS[r.from - 1]}-${MONTHS[r.to - 1]} ${currentYear()}`; };
+    const dateRange = () => ({ from: ui.dateFrom.value, to: ui.dateTo.value });
+    const iso = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+    const rangeLabel = () => `${ui.dateFrom.value} to ${ui.dateTo.value}`;
 
     function counts() {
         const min = parseInt(ui.minC.value);
@@ -149,13 +148,13 @@
 
     function refreshTimeline() {
         const y = currentYear();
-        const { from, to } = monthRange();
+        const { from, to } = dateRange();
         let first = -1, last = -1;
         document.querySelectorAll('.cell').forEach(cell => {
             const w = parseInt(cell.dataset.week), d = parseInt(cell.dataset.day);
             const date = getDateForCell(w, d);
-            const m = date.getMonth() + 1;
-            const ok = date.getFullYear() === y && m >= from && m <= to;
+            const day = iso(date);
+            const ok = date.getFullYear() === y && day >= from && day <= to;
             meta[w * 7 + d] = { ok, past: Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), 12) <= Date.now() };
             cell.classList.toggle('gd-out', !ok);
             if (ok) { if (first < 0 || w < first) first = w; if (w > last) last = w; }
@@ -204,31 +203,49 @@
         window.updateCount();
     }
 
-    function setMonths(from, to) {
-        ui.monthFrom.value = String(from);
-        ui.monthTo.value = String(to);
+    function setRange(from, to) {
+        ui.dateFrom.value = from;
+        ui.dateTo.value = to;
         refreshTimeline();
     }
 
-    ui.monthFrom.addEventListener('change', () => {
-        if (parseInt(ui.monthFrom.value) > parseInt(ui.monthTo.value)) ui.monthTo.value = ui.monthFrom.value;
+    // Keep both dates inside the chosen year. "changed" wins if they cross.
+    function fixRange(changed) {
+        const y = currentYear(), min = `${y}-01-01`, max = `${y}-12-31`;
+        [[ui.dateFrom, min], [ui.dateTo, max]].forEach(([input, fallback]) => {
+            input.min = min;
+            input.max = max;
+            if (!input.value || input.value < min || input.value > max) input.value = fallback;
+        });
+        if (ui.dateFrom.value > ui.dateTo.value) {
+            (changed === ui.dateTo ? ui.dateFrom : ui.dateTo).value = changed.value;
+        }
         refreshTimeline();
-    });
-    ui.monthTo.addEventListener('change', () => {
-        if (parseInt(ui.monthTo.value) < parseInt(ui.monthFrom.value)) ui.monthFrom.value = ui.monthTo.value;
-        refreshTimeline();
-    });
+    }
+
+    // On a year change, keep the same month and day in the new year.
+    function moveRangeToYear() {
+        const y = currentYear();
+        [ui.dateFrom, ui.dateTo].forEach(input => {
+            input.min = input.max = '';
+            if (input.value) input.value = `${y}-${input.value.slice(5).replace('02-29', '02-28')}`;
+        });
+        fixRange(ui.dateFrom);
+    }
+
+    ui.dateFrom.addEventListener('change', () => fixRange(ui.dateFrom));
+    ui.dateTo.addEventListener('change', () => fixRange(ui.dateTo));
     ui.minC.addEventListener('input', refreshTimeline);
     ui.maxC.addEventListener('input', refreshTimeline);
 
     const rangeChips = el('div', { class: 'ai-chips' }, [
-        ['Full year', 1, 12], ['Jan-Mar', 1, 3], ['Apr-Jun', 4, 6], ['Jul-Sep', 7, 9], ['Oct-Dec', 10, 12]
-    ].map(([label, a, b]) => el('span', { class: 'ai-chip', text: label, onclick: () => setMonths(a, b) })));
+        ['Full year', '01-01', '12-31'], ['Jan-Mar', '01-01', '03-31'], ['Apr-Jun', '04-01', '06-30'], ['Jul-Sep', '07-01', '09-30'], ['Oct-Dec', '10-01', '12-31']
+    ].map(([label, a, b]) => el('span', { class: 'ai-chip', text: label, onclick: () => setRange(`${currentYear()}-${a}`, `${currentYear()}-${b}`) })));
 
     const timelineBox = el('div', {}, [
         el('div', { class: 'form-group' }, [
             el('label', { text: 'Timeline' }),
-            el('div', { class: 'ai-row' }, [el('span', { class: 'form-hint', text: 'From' }), ui.monthFrom, el('span', { class: 'form-hint', text: 'to' }), ui.monthTo]),
+            el('div', { class: 'ai-row' }, [el('span', { class: 'form-hint', text: 'From' }), ui.dateFrom, el('span', { class: 'form-hint', text: 'to' }), ui.dateTo]),
             rangeChips, ui.rangeInfo, ui.rangeWarn, ui.clearOutside
         ]),
         el('div', { class: 'form-group' }, [
@@ -439,8 +456,8 @@
         return {
             points,
             year: parseInt(els.yearSelect.value),
-            monthFrom: monthRange().from,
-            monthTo: monthRange().to,
+            startDate: dateRange().from,
+            endDate: dateRange().to,
             minCommits: counts().min,
             maxCommits: counts().max,
             fillBg: els.fillBgCheckbox.checked,
@@ -515,9 +532,9 @@
     } else {
         studio.insertBefore(card('Timeline & commits', [timelineBox]), studio.firstChild);
     }
-    els.yearSelect.addEventListener('change', refreshTimeline);
+    els.yearSelect.addEventListener('change', moveRangeToYear);
     els.fillBgCheckbox.addEventListener('change', () => window.updateCount());
-    refreshTimeline();
+    fixRange(ui.dateFrom);
 
     (async function init() {
         ui.preset.value = 'gemini';

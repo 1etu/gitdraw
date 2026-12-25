@@ -33,6 +33,7 @@ func NewApp() *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	cleanupOldBinary()
 }
 
 type Point struct {
@@ -358,7 +359,7 @@ func printHelpGUI() {
 }
 
 func printVersionGUI() {
-	fmt.Println("gitdraw v1.0.5")
+	fmt.Println("gitdraw " + version)
 }
 
 func runGUI() {

@@ -24,6 +24,9 @@ const injectUI = `(function () {
   var s = document.createElement('script');
   s.src = 'ai.js';
   document.body.appendChild(s);
+  var u = document.createElement('script');
+  u.src = 'update.js';
+  document.body.appendChild(u);
 })();`
 
 func (a *App) domReady(ctx context.Context) {
@@ -56,7 +59,7 @@ func (a *App) SaveAISettings(settingsJSON string) string {
 	return reply(map[string]bool{"ok": true}, core.SaveSettings(s))
 }
 
-// width is how many week columns the picture may use (the selected months).
+// width is how many week columns the picture may use (the selected dates).
 func (a *App) AIDrawArt(cfgJSON, prompt, feedback, previousJSON string, width int) string {
 	var cfg ai.Config
 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
